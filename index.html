@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bubble Pop! 🫧</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #1a1040; }
+
+  #video {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1); /* mirror, so it behaves like a mirror */
+  }
+  #game {
+    position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+  }
+
+  /* ---- Start screen ---- */
+  #startScreen {
+    position: fixed; inset: 0; z-index: 10;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 28px;
+    background: linear-gradient(135deg, #ff6b9d 0%, #feca57 35%, #48dbfb 70%, #a29bfe 100%);
+    font-family: -apple-system, "Helvetica Neue", sans-serif;
+    text-align: center;
+  }
+  #startScreen h1 { color: #fff; font-size: 56px; text-shadow: 0 4px 16px rgba(0,0,0,.25); }
+  #startBtn {
+    font-size: 40px; padding: 28px 64px; border: none; border-radius: 60px;
+    background: #fff; color: #5b2c6f; font-weight: 800; cursor: pointer;
+    box-shadow: 0 10px 30px rgba(0,0,0,.3);
+    animation: breathe 1.6s ease-in-out infinite;
+    font-family: inherit;
+  }
+  @keyframes breathe { 0%,100% { transform: scale(1); } 50% { transform: scale(1.07); } }
+  #startScreen p { color: rgba(255,255,255,.95); font-size: 18px; max-width: 460px; line-height: 1.5; padding: 0 20px; }
+  #camError { color: #fff; background: rgba(0,0,0,.35); border-radius: 12px; padding: 12px 18px; display: none; }
+
+  /* ---- In-game UI (small + dull on purpose, away from toddler attention) ---- */
+  #muteBtn {
+    position: fixed; top: 14px; right: 14px; z-index: 5;
+    width: 44px; height: 44px; border-radius: 50%; border: none;
+    background: rgba(0,0,0,.35); color: #fff; font-size: 20px; cursor: pointer;
+    opacity: .45;
+  }
+  #muteBtn:hover { opacity: .9; }
+  #popCounter {
+    position: fixed; bottom: 10px; left: 14px; z-index: 5;
+    color: rgba(255,255,255,.5); font: 600 14px -apple-system, sans-serif;
+    text-shadow: 0 1px 3px rgba(0,0,0,.5); pointer-events: none;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<video id="video" autoplay playsinline muted></video>
+<canvas id="game"></canvas>
+
+<button id="muteBtn" class="hidden" title="Mute sounds">🔊</button>
+<div id="popCounter" class="hidden"></div>
+
+<div id="startScreen">
+  <h1>🫧 Bubble Pop! 🫧</h1>
+  <button id="startBtn">Tap to play!</button>
+  <p>Wave, wiggle, and dance to pop the bubbles!<br>
+     The camera stays on this computer — nothing is recorded or sent anywhere.</p>
+  <div id="camError"></div>
+</div>
+
+<script>
+'use strict';
+
+/* ================= TUNING KNOBS =================
+   If popping is TOO EASY (bubbles pop while she sits still),
+   raise these a little. If TOO HARD, lower them. */
+const PIXEL_DIFF_THRESHOLD = 30;   // 0-255: how different a pixel must be between frames to count as "moving"
+const MOTION_FRACTION      = 0.16; // 0-1: how much of a bubble's area must be moving to pop it
+/* ================================================ */
+
+const BUBBLE_COUNT     = 6;
+const GRACE_PERIOD_MS  = 700;     // new bubbles can't pop right away
+const RESPAWN_MIN_MS   = 600;
+const RESPAWN_MAX_MS   = 1400;
+const CRITTER_MIN_MS   = 6000;    // a cute friend flies by every 6-12 seconds
+const CRITTER_MAX_MS   = 12000;
+const CELEBRATE_EVERY  = 10;      // big celebration every N pops
+const IDLE_NUDGE_MS    = 20000;   // wiggle + chime after this much stillness
+const GRID_W = 64, GRID_H = 48;   // motion-detection resolution
+
+const video    = document.getElementById('video');
+const canvas   = document.getElementById('game');
+const ctx      = canvas.getContext('2d');
+const startScr = document.getElementById('startScreen');
+const startBtn = document.getElementById('startBtn');
+const camError = document.getElementById('camError');
+const muteBtn  = document.getElementById('muteBtn');
+const counterEl = document.getElementById('popCounter');
+
+const motionCanvas = document.createElement('canvas');
+motionCanvas.width = GRID_W; motionCanvas.height = GRID_H;
+const motionCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
+
+let W = 0, H = 0;
+let prevFrame = null;
+let motionMap = new Uint8Array(GRID_W * GRID_H); // 1 = moving cell
+let bubbles = [];
+let particles = [];
+let rings = [];
+let popCount = 0;
+let celebrating = false;
+let celebrateUntil = 0;
+let lastMotionTime = 0;
+let lastNudgeTime = 0;
+let running = false;
+let muted = false;
+
+const CONFETTI_COLORS = ['#ff6b9d','#feca57','#48dbfb','#a29bfe','#1dd1a1','#ff9ff3','#f368e0','#ff9f43'];
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------- Audio (all synthesized — no sound files) ---------- */
+let audioCtx = null, masterGain = null;
+
+function initAudio() {
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.6;
+  masterGain.connect(audioCtx.destination);
+}
+
+function playPop() {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  // pitched blip, random pitch so it never gets monotonous
+  const osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  const f = 400 + Math.random() * 500;
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(f, t);
+  osc.frequency.exponentialRampToValueAtTime(f * 0.4, t + 0.12);
+  g.gain.setValueAtTime(0.5, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+  osc.connect(g).connect(masterGain);
+  osc.start(t); osc.stop(t + 0.16);
+  // short noise burst for the "pop" texture
+  const len = Math.floor(audioCtx.sampleRate * 0.06);
+  const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const noise = audioCtx.createBufferSource();
+  noise.buffer = buf;
+  const ng = audioCtx.createGain();
+  ng.gain.setValueAtTime(0.25, t);
+  ng.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+  noise.connect(ng).connect(masterGain);
+  noise.start(t);
+}
+
+function playFanfare() {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  [523, 659, 784, 1047, 1319].forEach((freq, i) => { // C5 E5 G5 C6 E6
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.value = freq;
+    const start = t + i * 0.14;
+    g.gain.setValueAtTime(0, start);
+    g.gain.linearRampToValueAtTime(0.35, start + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.001, start + 0.5);
+    osc.connect(g).connect(masterGain);
+    osc.start(start); osc.stop(start + 0.55);
+  });
+}
+
+function playGiggle() {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  [880, 1100, 1320].forEach((freq, i) => {
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    const start = t + i * 0.09;
+    osc.frequency.setValueAtTime(freq, start);
+    osc.frequency.exponentialRampToValueAtTime(freq * 1.25, start + 0.07);
+    g.gain.setValueAtTime(0, start);
+    g.gain.linearRampToValueAtTime(0.3, start + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, start + 0.12);
+    osc.connect(g).connect(masterGain);
+    osc.start(start); osc.stop(start + 0.13);
+  });
+}
+
+function playChime() {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  [880, 1175].forEach((freq, i) => {
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    const start = t + i * 0.22;
+    g.gain.setValueAtTime(0, start);
+    g.gain.linearRampToValueAtTime(0.18, start + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.001, start + 0.7);
+    osc.connect(g).connect(masterGain);
+    osc.start(start); osc.stop(start + 0.75);
+  });
+}
+
+/* ---------- Bubbles ---------- */
+function makeBubble(fromEdge) {
+  const r = (0.08 + Math.random() * 0.06) * H;
+  const spd = (0.10 + Math.random() * 0.09) * H / 1000; // px per ms — a brisk float
+  let x, y, angle;
+  if (fromEdge) {
+    const edge = Math.floor(Math.random() * 4); // 0 bottom, 1 top, 2 left, 3 right
+    const tilt = (Math.random() - 0.5) * (Math.PI / 3);
+    if (edge === 0)      { x = Math.random() * W; y = H + r; angle = -Math.PI / 2 + tilt; }
+    else if (edge === 1) { x = Math.random() * W; y = -r;    angle =  Math.PI / 2 + tilt; }
+    else if (edge === 2) { x = -r; y = Math.random() * H;    angle =  tilt; }
+    else                 { x = W + r; y = Math.random() * H; angle =  Math.PI + tilt; }
+  } else {
+    x = r + Math.random() * (W - 2 * r);
+    y = Math.random() * H;
+    angle = Math.random() * Math.PI * 2;
+  }
+  return {
+    x, y, r,
+    vx: Math.cos(angle) * spd,
+    vy: Math.sin(angle) * spd,
+    hue: Math.floor(Math.random() * 360),
+    phase: Math.random() * Math.PI * 2,
+    wobbleAmp: 12 + Math.random() * 18,
+    alive: true,
+    bornAt: performance.now(),
+    respawnAt: 0,
+    nudge: 0, // extra wiggle from idle nudge
+  };
+}
+
+function initBubbles() {
+  bubbles = [];
+  for (let i = 0; i < BUBBLE_COUNT; i++) bubbles.push(makeBubble(false));
+}
+
+function popBubble(b, now) {
+  b.alive = false;
+  b.respawnAt = now + RESPAWN_MIN_MS + Math.random() * (RESPAWN_MAX_MS - RESPAWN_MIN_MS);
+  popCount++;
+  counterEl.textContent = `pops: ${popCount}`;
+  playPop();
+  rings.push({ x: b.x, y: b.y, r: b.r * 0.6, maxR: b.r * 1.8, life: 1, hue: b.hue });
+  for (let i = 0; i < 25; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 2 + Math.random() * 6;
+    particles.push({
+      x: b.x, y: b.y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 3,
+      size: 6 + Math.random() * 10,
+      color: CONFETTI_COLORS[Math.floor(Math.random() * CONFETTI_COLORS.length)],
+      rot: Math.random() * Math.PI, vrot: (Math.random() - 0.5) * 0.4,
+      life: 1,
+    });
+  }
+  if (popCount % CELEBRATE_EVERY === 0) startCelebration(now);
+}
+
+/* ---------- Celebration ---------- */
+function startCelebration(now) {
+  celebrating = true;
+  celebrateUntil = now + 3000;
+  playFanfare();
+}
+
+function celebrationConfetti() {
+  // steady rain from the top while celebrating
+  for (let i = 0; i < 4; i++) {
+    particles.push({
+      x: Math.random() * W, y: -20,
+      vx: (Math.random() - 0.5) * 2, vy: 2 + Math.random() * 4,
+      size: 8 + Math.random() * 12,
+      color: CONFETTI_COLORS[Math.floor(Math.random() * CONFETTI_COLORS.length)],
+      rot: Math.random() * Math.PI, vrot: (Math.random() - 0.5) * 0.3,
+      life: 1.5,
+    });
+  }
+}
+
+/* ---------- Cute friends (butterflies & co.) ---------- */
+const CRITTER_EMOJI = ['🦋', '🐥', '🐰', '⭐', '🎈', '🐠'];
+/* Special friends: drop PNG files (transparent background works best) into the
+   "friends" folder and list the filenames here. Missing files are skipped. */
+const FRIEND_IMAGES = ['eevee.png', 'elsa.png', 'anna.png'];
+const friendImgs = [];
+FRIEND_IMAGES.forEach(name => {
+  const img = new Image();
+  img.onload = () => friendImgs.push(img);
+  img.src = 'friends/' + name;
+});
+let critters = [];
+let nextCritterAt = 0;
+
+function spawnCritter(now) {
+  const fromLeft = Math.random() < 0.5;
+  // special friends (Eevee, Elsa, Anna...) show up half the time once loaded
+  const img = friendImgs.length > 0 && Math.random() < 0.5
+    ? friendImgs[Math.floor(Math.random() * friendImgs.length)] : null;
+  const size = (img ? 0.18 + Math.random() * 0.07 : 0.10 + Math.random() * 0.05) * H;
+  critters.push({
+    img,
+    emoji: CRITTER_EMOJI[Math.floor(Math.random() * CRITTER_EMOJI.length)],
+    x: fromLeft ? -size : W + size,
+    baseY: (0.15 + Math.random() * 0.55) * H,
+    vx: (fromLeft ? 1 : -1) * (0.09 + Math.random() * 0.05) * H / 1000,
+    size,
+    amp: img ? 8 + Math.random() * 10 : 15 + Math.random() * 25, // characters glide, critters flutter
+
+    phase: Math.random() * Math.PI * 2,
+    bornAt: now,
+    happy: 0, // >0 while doing the tickled happy dance
+  });
+}
+
+function heartBurst(x, y) {
+  const chars = ['💖', '💛', '💙', '✨', '💚'];
+  for (let i = 0; i < 10; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 1.5 + Math.random() * 4;
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 2.5,
+      size: 18 + Math.random() * 14,
+      char: chars[Math.floor(Math.random() * chars.length)],
+      rot: 0, vrot: (Math.random() - 0.5) * 0.2,
+      life: 1.2,
+    });
+  }
+}
+
+function updateCritters(now, dt) {
+  if (now >= nextCritterAt) {
+    spawnCritter(now);
+    nextCritterAt = now + CRITTER_MIN_MS + Math.random() * (CRITTER_MAX_MS - CRITTER_MIN_MS);
+  }
+  for (let i = critters.length - 1; i >= 0; i--) {
+    const c = critters[i];
+    c.x += c.vx * dt * (c.happy > 0 ? 2.2 : 1); // zooms off happily after a tickle
+    if (c.happy > 0) c.happy -= dt;
+    if (c.x < -c.size * 1.5 || c.x > W + c.size * 1.5) { critters.splice(i, 1); continue; }
+    const y = c.baseY + Math.sin(now / 350 + c.phase) * c.amp;
+
+    // tickle check — moving near a friend makes it giggle
+    if (c.happy <= 0 && now - c.bornAt > 1000 && prevFrame &&
+        bubbleMotionFraction({ x: c.x, y, r: c.size * 0.55 }) >= MOTION_FRACTION) {
+      c.happy = 1200;
+      heartBurst(c.x, y);
+      playGiggle();
+    }
+
+    ctx.save();
+    ctx.translate(c.x, y);
+    if (c.vx < 0) ctx.scale(-1, 1); // face the way it's going
+    const wiggle = c.happy > 0 ? Math.sin(now / 60) * 0.35 : Math.sin(now / 300 + c.phase) * 0.12;
+    ctx.rotate(wiggle);
+    if (c.img) {
+      const h = c.size;
+      const w = h * (c.img.width / c.img.height);
+      ctx.drawImage(c.img, -w / 2, -h / 2, w, h);
+    } else {
+      ctx.font = `${Math.floor(c.size)}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(c.emoji, 0, 0);
+    }
+    ctx.restore();
+  }
+}
+
+/* ---------- Motion detection ----------
+   The motion grid is captured MIRRORED so it matches what she sees on screen.
+   Screen coords map to grid coords through the object-fit:cover crop. */
+let coverScale = 1, coverOffX = 0, coverOffY = 0;
+
+function updateCoverMapping() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return;
+  coverScale = Math.max(W / vw, H / vh);
+  coverOffX = (vw * coverScale - W) / 2;
+  coverOffY = (vh * coverScale - H) / 2;
+}
+
+function screenToGrid(x, y) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const vx = (x + coverOffX) / coverScale; // mirrored video space (grid is captured mirrored too)
+  const vy = (y + coverOffY) / coverScale;
+  return [ (vx / vw) * GRID_W, (vy / vh) * GRID_H ];
+}
+
+function updateMotion(now) {
+  if (video.readyState < 2 || !video.videoWidth) return;
+  motionCtx.setTransform(-1, 0, 0, 1, GRID_W, 0); // mirror to match display
+  motionCtx.drawImage(video, 0, 0, GRID_W, GRID_H);
+  const frame = motionCtx.getImageData(0, 0, GRID_W, GRID_H).data;
+  if (prevFrame) {
+    let anyMotion = 0;
+    for (let i = 0, c = 0; i < frame.length; i += 4, c++) {
+      const lum  = frame[i] * 0.3 + frame[i + 1] * 0.59 + frame[i + 2] * 0.11;
+      const plum = prevFrame[i] * 0.3 + prevFrame[i + 1] * 0.59 + prevFrame[i + 2] * 0.11;
+      const moving = Math.abs(lum - plum) > PIXEL_DIFF_THRESHOLD ? 1 : 0;
+      motionMap[c] = moving;
+      anyMotion += moving;
+    }
+    if (anyMotion > 6) lastMotionTime = now; // a few cells = somebody is moving
+  }
+  prevFrame = frame.slice();
+}
+
+function bubbleMotionFraction(b) {
+  const [gx, gy] = screenToGrid(b.x, b.y);
+  const gr = (b.r / coverScale / video.videoWidth) * GRID_W;
+  let total = 0, moving = 0;
+  const x0 = Math.max(0, Math.floor(gx - gr)), x1 = Math.min(GRID_W - 1, Math.ceil(gx + gr));
+  const y0 = Math.max(0, Math.floor(gy - gr)), y1 = Math.min(GRID_H - 1, Math.ceil(gy + gr));
+  for (let cy = y0; cy <= y1; cy++) {
+    for (let cx = x0; cx <= x1; cx++) {
+      const dx = cx + 0.5 - gx, dy = cy + 0.5 - gy;
+      if (dx * dx + dy * dy > gr * gr) continue;
+      total++;
+      moving += motionMap[cy * GRID_W + cx];
+    }
+  }
+  return total > 0 ? moving / total : 0;
+}
+
+/* ---------- Drawing ---------- */
+function drawBubble(b, now) {
+  const spd = Math.hypot(b.vx, b.vy) || 1;
+  const wob = Math.sin(now / 700 + b.phase) * b.wobbleAmp * (1 + b.nudge);
+  const x = b.x + (-b.vy / spd) * wob, y = b.y + (b.vx / spd) * wob;
+  const grad = ctx.createRadialGradient(x - b.r * 0.3, y - b.r * 0.3, b.r * 0.1, x, y, b.r);
+  grad.addColorStop(0, `hsla(${b.hue}, 100%, 88%, .85)`);
+  grad.addColorStop(0.7, `hsla(${b.hue}, 95%, 65%, .45)`);
+  grad.addColorStop(1, `hsla(${(b.hue + 60) % 360}, 95%, 60%, .55)`);
+  ctx.beginPath();
+  ctx.arc(x, y, b.r, 0, Math.PI * 2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = `hsla(${b.hue}, 90%, 75%, .9)`;
+  ctx.stroke();
+  // white highlight
+  ctx.beginPath();
+  ctx.ellipse(x - b.r * 0.35, y - b.r * 0.4, b.r * 0.22, b.r * 0.13, -0.6, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,.8)';
+  ctx.fill();
+}
+
+function drawYay(now) {
+  const t = (celebrateUntil - now) / 3000; // 1 → 0
+  const scale = 1 + Math.sin(now / 120) * 0.08;
+  ctx.save();
+  ctx.translate(W / 2, H / 2);
+  ctx.rotate(Math.sin(now / 250) * 0.06);
+  ctx.scale(scale, scale);
+  ctx.font = `900 ${Math.floor(H * 0.22)}px -apple-system, "Helvetica Neue", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const grad = ctx.createLinearGradient(-W / 4, 0, W / 4, 0);
+  CONFETTI_COLORS.slice(0, 5).forEach((c, i) => grad.addColorStop(i / 4, c));
+  ctx.globalAlpha = Math.min(1, t * 4);
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = 'rgba(255,255,255,.9)';
+  ctx.strokeText('YAY!', 0, 0);
+  ctx.fillStyle = grad;
+  ctx.fillText('YAY!', 0, 0);
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- Main loop ---------- */
+let lastTime = 0;
+
+function loop(now) {
+  if (!running) return;
+  const dt = Math.min(50, now - lastTime || 16);
+  lastTime = now;
+
+  updateMotion(now);
+  ctx.clearRect(0, 0, W, H);
+
+  // idle nudge: wiggle bubbles + soft chime when nothing has moved for a while
+  const idle = lastMotionTime > 0 && now - lastMotionTime > IDLE_NUDGE_MS;
+  if (idle && now - lastNudgeTime > IDLE_NUDGE_MS) {
+    lastNudgeTime = now;
+    playChime();
+  }
+
+  for (const b of bubbles) {
+    if (!b.alive) {
+      if (now >= b.respawnAt) {
+        Object.assign(b, makeBubble(true));
+      } else continue;
+    }
+    b.nudge = idle ? 1.5 : Math.max(0, b.nudge - dt / 400);
+    const boost = 1 + (idle ? 0.4 : 0);
+    b.x += b.vx * dt * boost;
+    b.y += b.vy * dt * boost;
+    if (b.x < -2 * b.r || b.x > W + 2 * b.r || b.y < -2 * b.r || b.y > H + 2 * b.r) {
+      Object.assign(b, makeBubble(true)); continue;
+    }
+
+    // pop check (after the grace period)
+    if (now - b.bornAt > GRACE_PERIOD_MS && prevFrame &&
+        bubbleMotionFraction(b) >= MOTION_FRACTION) {
+      popBubble(b, now);
+      continue;
+    }
+    drawBubble(b, now);
+  }
+
+  updateCritters(now, dt);
+
+  // pop rings
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const ring = rings[i];
+    ring.life -= dt / 350;
+    if (ring.life <= 0) { rings.splice(i, 1); continue; }
+    const rr = ring.r + (1 - ring.life) * (ring.maxR - ring.r);
+    ctx.beginPath();
+    ctx.arc(ring.x, ring.y, rr, 0, Math.PI * 2);
+    ctx.lineWidth = 6 * ring.life;
+    ctx.strokeStyle = `hsla(${ring.hue}, 95%, 75%, ${ring.life})`;
+    ctx.stroke();
+  }
+
+  // confetti
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt / 1400;
+    if (p.life <= 0 || p.y > H + 30) { particles.splice(i, 1); continue; }
+    p.vy += dt * 0.012; // gravity
+    p.x += p.vx * dt * 0.06;
+    p.y += p.vy * dt * 0.06;
+    p.rot += p.vrot * dt * 0.06;
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.globalAlpha = Math.min(1, p.life);
+    if (p.char) {
+      ctx.font = `${Math.floor(p.size)}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(p.char, 0, 0);
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
+    }
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+
+  if (celebrating) {
+    if (now < celebrateUntil) {
+      celebrationConfetti();
+      drawYay(now);
+    } else {
+      celebrating = false;
+    }
+  }
+
+  requestAnimationFrame(loop);
+}
+
+/* ---------- Start / controls ---------- */
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  try {
+    initAudio();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+    updateCoverMapping();
+    video.addEventListener('resize', updateCoverMapping);
+    window.addEventListener('resize', updateCoverMapping);
+
+    try { await document.documentElement.requestFullscreen(); } catch (e) { /* fullscreen optional */ }
+
+    startScr.classList.add('hidden');
+    muteBtn.classList.remove('hidden');
+    counterEl.classList.remove('hidden');
+    counterEl.textContent = 'pops: 0';
+    initBubbles();
+    critters = [];
+    nextCritterAt = performance.now() + 3000; // first friend flies in after a few seconds
+    lastMotionTime = performance.now();
+    running = true;
+    requestAnimationFrame(loop);
+  } catch (err) {
+    startBtn.disabled = false;
+    camError.style.display = 'block';
+    camError.textContent = 'Could not start the camera. Check that the browser has camera permission (System Settings → Privacy & Security → Camera), then try again.';
+  }
+});
+
+muteBtn.addEventListener('click', () => {
+  muted = !muted;
+  muteBtn.textContent = muted ? '🔇' : '🔊';
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    running = false;
+    if (audioCtx) audioCtx.suspend();
+  } else if (video.srcObject) {
+    running = true;
+    lastTime = 0;
+    if (audioCtx) audioCtx.resume();
+    requestAnimationFrame(loop);
+  }
+});
+</script>
+</body>
+</html>
